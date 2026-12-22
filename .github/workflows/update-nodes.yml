@@ -1,0 +1,119 @@
+name: Update Nodes
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch and filter fresh free nodes
+        run: |
+          python3 - << 'EOF'
+          import base64
+          import os
+          import re
+          import urllib.request
+          from urllib.parse import urlparse
+
+          SOURCES = [
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/ss.txt",
+              "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
+              "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
+          ]
+
+          priority = []
+          regular = []
+          seen = set()
+
+          def collect(text, force_priority=False):
+              for raw in text.splitlines():
+                  line = raw.strip()
+                  if not line or len(line) > 1200:
+                      continue
+                  if not re.match(r"^(vless|hysteria2|hy2|trojan|ss)://", line, re.I):
+                      continue
+                  try:
+                      parsed = urlparse(line)
+                      host = (parsed.hostname or "").lower()
+                      port = parsed.port or 0
+                  except Exception:
+                      continue
+                  if not host or port <= 0 or port > 65535:
+                      continue
+                  if host in ("127.0.0.1", "localhost", "0.0.0.0") or host.endswith(".ir"):
+                      continue
+                  key = f"{host}:{port}"
+                  if key in seen:
+                      continue
+                  seen.add(key)
+
+                  low = line.lower()
+                  is_strong = (
+                      force_priority
+                      or "security=reality" in low
+                      or low.startswith("hysteria2://")
+                      or low.startswith("hy2://")
+                      or "security=tls" in low
+                  )
+                  if is_strong:
+                      if len(priority) < 45:
+                          priority.append(line)
+                  else:
+                      if len(regular) < 25:
+                          regular.append(line)
+
+          # Optional manual_nodes.txt in repo root gets top priority
+          if os.path.exists("manual_nodes.txt"):
+              with open("manual_nodes.txt", "r", encoding="utf-8", errors="ignore") as f:
+                  collect(f.read(), force_priority=True)
+
+          for url in SOURCES:
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "SyncBot/1.0"})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      body = resp.read().decode("utf-8", errors="ignore").strip()
+                  if not body:
+                      continue
+                  if "://" not in body:
+                      try:
+                          decoded = base64.b64decode(body).decode("utf-8", errors="ignore")
+                          if "://" in decoded:
+                              body = decoded
+                      except Exception:
+                          pass
+                  collect(body)
+                  if len(priority) >= 45 and len(regular) >= 25:
+                      break
+              except Exception as e:
+                  print(f"Skip {url}: {e}")
+
+          merged = (priority + regular)[:60]
+          print(f"Collected {len(merged)} nodes ({len(priority)} priority, {len(regular)} regular)")
+          if merged:
+              encoded = base64.b64encode("\n".join(merged).encode("utf-8")).decode("ascii")
+              with open("nodes.txt", "w", encoding="utf-8") as f:
+                  f.write(encoded + "\n")
+          EOF
+
+      - name: Commit updated nodes.txt
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f nodes.txt ] && [ -n "$(git status --porcelain nodes.txt)" ]; then
+            git add nodes.txt
+            git commit -m "chore: update nodes"
+            git push
+          else
+            echo "No changes to commit"
+          fi
